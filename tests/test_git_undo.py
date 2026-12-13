@@ -1,0 +1,210 @@
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout, redirect_stderr
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import git_undo  # noqa: E402
+
+ENV = dict(os.environ)
+ENV.update({
+    "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
+    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+})
+
+
+class RepoCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.repo = os.path.join(self.tmp, "repo")
+        os.makedirs(self.repo)
+        self.git("init", "-b", "main")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def git(self, *args, check=True):
+        done = subprocess.run(["git", "-C", self.repo] + list(args), env=ENV,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if check:
+            self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def write(self, name, text):
+        with open(os.path.join(self.repo, name), "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    def commit(self, name, text, message):
+        self.write(name, text)
+        self.git("add", name)
+        self.git("commit", "-m", message)
+
+    def mark_pushed(self):
+        """A remote-tracking ref that contains HEAD, without configuring a remote."""
+        sha = self.git("rev-parse", "HEAD").strip()
+        self.git("update-ref", "refs/remotes/origin/main", sha)
+
+    def run_tool(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        cwd = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            with redirect_stdout(out), redirect_stderr(err):
+                code = git_undo.main(["git_undo.py"] + list(args))
+        finally:
+            os.chdir(cwd)
+        return code, out.getvalue(), err.getvalue()
+
+
+class Advice(RepoCase):
+    def test_unpushed_clean_tree_keeps_the_changes_staged(self):
+        self.commit("f", "a\n", "base")
+        self.commit("f", "b\n", "the commit I regret")
+        current = git_undo.state(self.repo)
+        plan = git_undo.advice(current)
+        self.assertFalse(current["pushed"])
+        self.assertEqual(current["dirty_files"], 0)
+        self.assertEqual(plan["safe"], "git reset --soft HEAD~1")
+        self.assertIsNone(plan["avoid"])
+
+    def test_uncommitted_work_makes_hard_reset_the_thing_to_avoid(self):
+        self.commit("f", "a\n", "base")
+        self.commit("f", "b\n", "bad")
+        self.write("f", "uncommitted change\n")
+        current = git_undo.state(self.repo)
+        plan = git_undo.advice(current)
+        self.assertEqual(current["dirty_files"], 1)
+        self.assertEqual(plan["safe"], "git reset --soft HEAD~1")
+        self.assertIn("--hard", plan["avoid"])
+        self.assertIn("uncommitted", plan["note"])
+
+    def test_pushed_commit_is_undone_with_revert(self):
+        self.commit("f", "a\n", "base")
+        self.commit("f", "b\n", "bad pushed commit")
+        self.mark_pushed()
+        current = git_undo.state(self.repo)
+        plan = git_undo.advice(current)
+        self.assertTrue(current["pushed"])
+        self.assertEqual(plan["safe"], "git revert HEAD")
+        self.assertIn("force-with-lease", plan["note"])
+
+    def test_the_only_commit_is_removed_with_update_ref(self):
+        self.commit("f", "a\n", "the first commit")
+        current = git_undo.state(self.repo)
+        plan = git_undo.advice(current)
+        self.assertTrue(current["commit"]["is_root"])
+        self.assertEqual(plan["safe"], "git update-ref -d HEAD")
+
+    def test_a_merge_is_reverted_with_the_first_parent(self):
+        self.commit("f", "a\n", "base")
+        self.git("checkout", "-b", "side")
+        self.commit("g", "s\n", "side work")
+        self.git("checkout", "main")
+        self.commit("h", "m\n", "main work")
+        self.git("merge", "--no-ff", "side", "-m", "merge side")
+        self.mark_pushed()
+        current = git_undo.state(self.repo)
+        plan = git_undo.advice(current)
+        self.assertTrue(current["commit"]["is_merge"])
+        self.assertEqual(plan["safe"], "git revert -m 1 HEAD")
+
+    def test_an_unpushed_merge_can_simply_be_reset(self):
+        self.commit("f", "a\n", "base")
+        self.git("checkout", "-b", "side")
+        self.commit("g", "s\n", "side work")
+        self.git("checkout", "main")
+        self.commit("h", "m\n", "main work")
+        self.git("merge", "--no-ff", "side", "-m", "merge side")
+        plan = git_undo.advice(git_undo.state(self.repo))
+        self.assertEqual(plan["safe"], "git reset --soft HEAD~1")
+
+    def test_an_unfinished_merge_is_aborted_before_anything_else(self):
+        self.commit("f", "1\n", "base")
+        self.git("checkout", "-b", "other")
+        self.commit("f", "2\n", "other")
+        self.git("checkout", "main")
+        self.commit("f", "3\n", "main")
+        self.git("merge", "other", check=False)
+        current = git_undo.state(self.repo)
+        plan = git_undo.advice(current)
+        self.assertEqual(current["in_progress"]["command"], "git merge --abort")
+        self.assertEqual(plan["safe"], "git merge --abort")
+
+    def test_detached_head_is_reported(self):
+        self.commit("f", "a\n", "one")
+        self.commit("f", "b\n", "two")
+        self.git("checkout", "--detach", "HEAD")
+        current = git_undo.state(self.repo)
+        self.assertTrue(current["detached"])
+        self.assertIn("detached", git_undo.render(current, git_undo.advice(current)))
+
+    def test_no_commits_says_there_is_nothing_to_undo(self):
+        current = git_undo.state(self.repo)
+        plan = git_undo.advice(current)
+        self.assertIsNone(current["commit"])
+        self.assertIsNone(plan["safe"])
+        self.assertIn("no commits", plan["note"])
+
+
+class FileCounts(RepoCase):
+    def test_the_first_commit_reports_its_files(self):
+        self.commit("f", "a\n", "the first commit")
+        current = git_undo.state(self.repo)
+        self.assertEqual(current["commit"]["files"], ["f"])
+
+    def test_a_merge_reports_the_files_it_brought_in(self):
+        self.commit("f", "a\n", "base")
+        self.git("checkout", "-b", "side")
+        self.commit("g", "s\n", "side work")
+        self.git("checkout", "main")
+        self.commit("h", "m\n", "main work")
+        self.git("merge", "--no-ff", "side", "-m", "merge side")
+        current = git_undo.state(self.repo)
+        self.assertEqual(current["commit"]["files"], ["g"])
+
+
+class Command(RepoCase):
+    def test_json_has_state_and_advice(self):
+        self.commit("f", "a\n", "base")
+        self.commit("f", "b\n", "bad")
+        code, out, _ = self.run_tool("--json")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertIn("state", payload)
+        self.assertIn("advice", payload)
+        self.assertEqual(payload["advice"]["safe"], "git reset --soft HEAD~1")
+        self.assertEqual(payload["state"]["commit"]["subject"], "bad")
+
+    def test_plain_output_names_the_command(self):
+        self.commit("f", "a\n", "base")
+        self.commit("f", "b\n", "bad")
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertIn("git reset --soft HEAD~1", out)
+
+    def test_not_a_repository_exits_two(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = git_undo.main(["git_undo.py", self.tmp])
+        self.assertEqual(code, 2)
+        self.assertIn("not a git repository", err.getvalue())
+
+    def test_unknown_option_exits_two(self):
+        code, _, err = self.run_tool("--force-it")
+        self.assertEqual(code, 2)
+        self.assertIn("unknown option", err)
+
+    def test_help_exits_zero(self):
+        code, out, _ = self.run_tool("--help")
+        self.assertEqual(code, 0)
+        self.assertIn("git-undo", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
