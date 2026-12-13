@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,7 @@ ENV.update({
     "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.com",
     "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.com",
     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+    "GIT_EDITOR": "true", "GIT_SEQUENCE_EDITOR": "true",
 })
 
 
@@ -167,6 +169,94 @@ class FileCounts(RepoCase):
         self.git("merge", "--no-ff", "side", "-m", "merge side")
         current = git_undo.state(self.repo)
         self.assertEqual(current["commit"]["files"], ["g"])
+
+
+class TheAdviceIsTrue(RepoCase):
+    """Run the command git-undo recommends, and check it does what the tool says.
+
+    This is the claim that matters: a tool that tells you to run something has
+    to be right about the effect. Each test asks for the advice, runs it, and
+    checks the repository ended up where the tool promised.
+    """
+
+    def advise_and_run(self):
+        current = git_undo.state(self.repo)
+        plan = git_undo.advice(current)
+        self.assertTrue(plan["safe"], "the tool offered no command")
+        done = subprocess.run(shlex.split(plan["safe"]), cwd=self.repo, env=ENV,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return plan
+
+    def test_reset_soft_keeps_the_change_staged(self):
+        self.commit("f", "one\n", "base")
+        self.commit("f", "two\n", "the commit I regret")
+        plan = self.advise_and_run()
+        self.assertEqual(plan["safe"], "git reset --soft HEAD~1")
+        self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "1")
+        self.assertEqual(self.git("diff", "--cached", "--name-only").strip(), "f")
+        with open(os.path.join(self.repo, "f"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "two\n")
+
+    def test_reset_soft_leaves_uncommitted_work_alone(self):
+        self.commit("f", "one\n", "base")
+        self.commit("f", "two\n", "bad")
+        self.write("g", "new file\n")
+        self.git("add", "g")
+        self.git("commit", "-m", "second bad")
+        self.write("f", "work in progress\n")
+        plan = self.advise_and_run()
+        self.assertEqual(plan["safe"], "git reset --soft HEAD~1")
+        with open(os.path.join(self.repo, "f"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "work in progress\n")
+        self.assertIn("g", self.git("diff", "--cached", "--name-only"))
+
+    def test_revert_undoes_a_pushed_commit_and_keeps_history(self):
+        self.commit("f", "one\n", "base")
+        self.commit("f", "two\n", "bad pushed commit")
+        self.mark_pushed()
+        plan = self.advise_and_run()
+        self.assertEqual(plan["safe"], "git revert HEAD")
+        self.assertEqual(self.git("rev-list", "--count", "HEAD").strip(), "3")
+        with open(os.path.join(self.repo, "f"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "one\n")
+
+    def test_revert_of_a_pushed_merge_drops_what_the_merge_brought(self):
+        self.commit("f", "base\n", "base")
+        self.git("checkout", "-b", "side")
+        self.commit("s", "side\n", "side work")
+        self.git("checkout", "main")
+        self.commit("m", "main\n", "main work")
+        self.git("merge", "--no-ff", "side", "-m", "merge side")
+        self.mark_pushed()
+        plan = self.advise_and_run()
+        self.assertEqual(plan["safe"], "git revert -m 1 HEAD")
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "s")))
+        self.assertTrue(os.path.exists(os.path.join(self.repo, "m")))
+
+    def test_update_ref_keeps_the_files_staged(self):
+        self.commit("f", "one\n", "the only commit")
+        plan = self.advise_and_run()
+        self.assertEqual(plan["safe"], "git update-ref -d HEAD")
+        self.assertNotEqual(subprocess.run(["git", "-C", self.repo, "rev-parse", "--verify", "HEAD"],
+                                           env=ENV, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE).returncode, 0)
+        self.assertIn("f", self.git("diff", "--cached", "--name-only"))
+        with open(os.path.join(self.repo, "f"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "one\n")
+
+    def test_merge_abort_returns_to_a_clean_tree(self):
+        self.commit("f", "1\n", "base")
+        self.git("checkout", "-b", "other")
+        self.commit("f", "2\n", "other")
+        self.git("checkout", "main")
+        self.commit("f", "3\n", "main")
+        self.git("merge", "other", check=False)
+        plan = self.advise_and_run()
+        self.assertEqual(plan["safe"], "git merge --abort")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        with open(os.path.join(self.repo, "f"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "3\n")
 
 
 class Command(RepoCase):
