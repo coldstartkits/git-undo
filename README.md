@@ -75,7 +75,7 @@ This is the whole tool, not a sample of one. There is nothing to buy, no account
 python3 -m unittest discover -s tests
 ```
 
-23 tests. They build real repositories in a temp directory and check each branch of the decision: unpushed and clean, unpushed with uncommitted work, pushed, the only commit, a merge before and after a push, an unfinished merge, a detached HEAD, a repository with no commits, and that the file counts are right for a first commit and for a merge.
+25 tests. They build real repositories in a temp directory and check each branch of the decision: unpushed and clean, unpushed with uncommitted work, pushed, the only commit, a merge before and after a push, an unfinished merge, a detached HEAD, a repository with no commits, and that the file counts are right for a first commit and for a merge.
 
 Six of them go further and take the command the tool recommends, run it in the throwaway repository, and check the repository ends up where the tool promised: the change staged, the uncommitted work still there, the merge reverted, the only commit removed with its files still staged. A tool that tells you to run something has to be right about the effect, so the tests run the advice rather than checking the string.
 
